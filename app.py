@@ -1,28 +1,35 @@
 from io import BytesIO
 import os
 import re
-import time
 import chromadb
 from dotenv import load_dotenv
 from google import genai
-from google.genai import errors, types
 from pypdf import PdfReader
 from rank_bm25 import BM25Okapi
 import streamlit as st
 
-# 1. Load API key and connect to existing ChromaDB folder
-load_dotenv(override=True)
-raw_key = os.getenv("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", "")
-api_key = str(raw_key).strip().strip('"').strip("'")
 
+def get_api_key() -> str:
+    load_dotenv(override=True)
+    key = os.getenv("GEMINI_API_KEY", "")
+    if not key:
+        try:
+            key = st.secrets.get("GEMINI_API_KEY", "")
+        except Exception:
+            key = ""
+    return str(key).strip().strip('"').strip("'")
+
+
+api_key = get_api_key()
 if not api_key:
-    st.error("GEMINI_API_KEY not found. Add it in Streamlit Cloud: Manage app -> Settings -> Secrets.")
+    st.error("GEMINI_API_KEY not found. Add it in .env locally or Streamlit Cloud Secrets.")
     st.stop()
 
 ai = genai.Client(api_key=api_key)
 
+# Uses ChromaDB's built-in local embedding model (all-MiniLM-L6-v2) with no API rate limits
 db = chromadb.PersistentClient(path="./chroma_db")
-collection = db.get_or_create_collection(name="my_notes")
+collection = db.get_or_create_collection(name="my_notes_local")
 
 st.set_page_config(page_title="PDF RAG Assistant", page_icon="📚")
 st.title("📚 Multi-PDF RAG Assistant")
@@ -32,24 +39,17 @@ def tokenize(text: str) -> list[str]:
     return re.findall(r"\w+", text.lower())
 
 
-# Helper: Inspect all indexed PDFs and their chunk counts
-def get_indexed_sources():
+def get_indexed_sources() -> dict[str, int]:
     data = collection.get(include=["metadatas"])
     counts = {}
-    legacy_ids = []
-    for doc_id, meta in zip(data["ids"], data["metadatas"]):
+    for meta in data["metadatas"]:
         if meta and meta.get("source"):
             src = meta["source"]
             counts[src] = counts.get(src, 0) + 1
-        else:
-            legacy_ids.append(doc_id)
-    if legacy_ids:
-        counts["notes.pdf (initial)"] = len(legacy_ids)
-    return counts, legacy_ids
+    return counts
 
 
-# Helper: Split each page into overlapping chunks tagged with filename & page number
-def extract_chunks(file_bytes: bytes, filename: str, chunk_size: int = 1800, overlap: int = 150):
+def extract_chunks(file_bytes: bytes, filename: str, chunk_size: int = 1500, overlap: int = 150):
     reader = PdfReader(BytesIO(file_bytes))
     chunks, metadatas = [], []
     step = chunk_size - overlap
@@ -67,32 +67,14 @@ def extract_chunks(file_bytes: bytes, filename: str, chunk_size: int = 1800, ove
     return chunks, metadatas
 
 
-# Helper: Embed a batch with automatic wait-and-retry on 429 rate limits
-def embed_with_retry(batch: list[str], status_box):
-    for attempt in range(4):
-        try:
-            res = ai.models.embed_content(
-                model="gemini-embedding-001",
-                contents=batch,
-                config=types.EmbedContentConfig(task_type="RETRIEVAL_DOCUMENT"),
-            )
-            return [emb.values for emb in res.embeddings]
-        except errors.APIError as e:
-            if getattr(e, "code", None) == 429 and attempt < 3:
-                status_box.info("Free-tier rate limit reached (100 chunks/min). Waiting 35s...")
-                time.sleep(35)
-            else:
-                raise
-
-
-# Helper: Combine ChromaDB vector search + local BM25 keyword search using RRF
-def hybrid_retrieve(search_text: str, selected_scope: str, legacy_ids: list[str], top_k: int = 4):
+def hybrid_retrieve(search_text: str, selected_scope: str, top_k: int = 4):
     if selected_scope == "All Documents":
         scoped_data = collection.get(include=["documents", "metadatas"])
-    elif selected_scope == "notes.pdf (initial)":
-        scoped_data = collection.get(ids=legacy_ids, include=["documents", "metadatas"])
     else:
-        scoped_data = collection.get(where={"source": selected_scope}, include=["documents", "metadatas"])
+        scoped_data = collection.get(
+            where={"source": selected_scope},
+            include=["documents", "metadatas"],
+        )
 
     scoped_ids = scoped_data["ids"]
     scoped_docs = scoped_data["documents"]
@@ -107,27 +89,18 @@ def hybrid_retrieve(search_text: str, selected_scope: str, legacy_ids: list[str]
     }
     candidate_k = min(8, len(scoped_ids))
 
-    # A. Semantic Vector Search
-    q_res = ai.models.embed_content(
-        model="gemini-embedding-001",
-        contents=search_text,
-        config=types.EmbedContentConfig(task_type="RETRIEVAL_QUERY"),
-    )
-    query_vector = q_res.embeddings[0].values
-
+    # A. Local Semantic Vector Search (no external embedding API call)
     if selected_scope == "All Documents":
-        vec_matches = collection.query(query_embeddings=[query_vector], n_results=candidate_k)
-    elif selected_scope == "notes.pdf (initial)":
-        vec_matches = collection.query(query_embeddings=[query_vector], n_results=candidate_k, ids=legacy_ids)
+        vec_matches = collection.query(query_texts=[search_text], n_results=candidate_k)
     else:
         vec_matches = collection.query(
-            query_embeddings=[query_vector],
+            query_texts=[search_text],
             n_results=candidate_k,
             where={"source": selected_scope},
         )
     vector_ids = vec_matches["ids"][0]
 
-    # B. Exact Keyword Search (BM25)
+    # B. Local Keyword Search (BM25)
     tokenized_corpus = [tokenize(doc) for doc in scoped_docs]
     query_tokens = tokenize(search_text)
     bm25_ids = []
@@ -160,7 +133,7 @@ def hybrid_retrieve(search_text: str, selected_scope: str, legacy_ids: list[str]
         )
         results.append(
             {
-                "source": meta.get("source", "notes.pdf (initial)"),
+                "source": meta.get("source", "Document"),
                 "page": meta.get("page", "?"),
                 "text": doc,
                 "match_type": match_type,
@@ -169,13 +142,13 @@ def hybrid_retrieve(search_text: str, selected_scope: str, legacy_ids: list[str]
     return results
 
 
-source_counts, legacy_ids = get_indexed_sources()
+source_counts = get_indexed_sources()
 st.caption(
-    f"Hybrid Search (Vector + BM25) • **{collection.count()}** chunks across **{len(source_counts)}** document(s)"
+    f"Local Hybrid Search (Vector + BM25) • **{collection.count()}** chunks across **{len(source_counts)}** document(s)"
 )
 
 
-# 2. Sidebar: Upload, Filter Scope, and Manage Documents
+# Sidebar: Upload, Filter Scope, and Manage Documents
 with st.sidebar:
     st.header("1. Add Documents")
     uploaded_files = st.file_uploader(
@@ -186,36 +159,22 @@ with st.sidebar:
 
     if st.button("Index Uploaded PDFs", disabled=not uploaded_files):
         for pdf in uploaded_files:
-            chunks, metadatas = extract_chunks(pdf.getvalue(), pdf.name)
-            if not chunks:
-                st.warning(f"No selectable text found in {pdf.name} (skipped).")
+            if pdf.name in source_counts:
+                st.info(f"{pdf.name} is already indexed (skipped).")
                 continue
 
-            status_box = st.empty()
-            progress_bar = st.progress(0.0)
-            vectors = []
-            batch_size = 30
+            with st.spinner(f"Indexing {pdf.name} locally..."):
+                chunks, metadatas = extract_chunks(pdf.getvalue(), pdf.name)
+                if not chunks:
+                    st.warning(f"No selectable text found in {pdf.name} (skipped).")
+                    continue
 
-            for i in range(0, len(chunks), batch_size):
-                batch = chunks[i : i + batch_size]
-                done_count = min(i + batch_size, len(chunks))
-                status_box.text(f"Indexing {pdf.name}: {done_count}/{len(chunks)} chunks...")
-                vectors.extend(embed_with_retry(batch, status_box))
-                progress_bar.progress(done_count / len(chunks))
-
-                if done_count < len(chunks):
-                    status_box.text(f"Indexed {done_count}/{len(chunks)}. Pausing 25s for rate limit...")
-                    time.sleep(25)
-
-            collection.upsert(
-                ids=[f"{pdf.name}_chunk_{i}" for i in range(len(chunks))],
-                documents=chunks,
-                embeddings=vectors,
-                metadatas=metadatas,
-            )
-            status_box.empty()
-            progress_bar.empty()
-            st.success(f"Indexed {len(chunks)} chunks from {pdf.name}")
+                collection.upsert(
+                    ids=[f"{pdf.name}_chunk_{i}" for i in range(len(chunks))],
+                    documents=chunks,
+                    metadatas=metadatas,
+                )
+                st.success(f"Indexed {len(chunks)} chunks from {pdf.name}")
         st.rerun()
 
     st.divider()
@@ -231,10 +190,7 @@ with st.sidebar:
 
         doc_to_delete = st.selectbox("Remove a Document", list(source_counts.keys()))
         if st.button("Delete Selected Document"):
-            if doc_to_delete == "notes.pdf (initial)":
-                collection.delete(ids=legacy_ids)
-            else:
-                collection.delete(where={"source": doc_to_delete})
+            collection.delete(where={"source": doc_to_delete})
             st.rerun()
 
     if st.button("Clear Chat History"):
@@ -242,7 +198,7 @@ with st.sidebar:
         st.rerun()
 
 
-# 3. Main Area: Chat Interface with Follow-Up Memory & Hybrid Citations
+# Main Area: Chat Interface with Follow-Up Memory & Hybrid Citations
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
@@ -272,7 +228,7 @@ if question := st.chat_input("Ask a question (or follow-up) about your PDFs...")
                 prev_user_turns = [m["content"] for m in prior_messages if m["role"] == "user"]
                 search_text = f"{prev_user_turns[-1]} — {question}" if prev_user_turns else question
 
-                sources = hybrid_retrieve(search_text, selected_scope, legacy_ids, top_k=4)
+                sources = hybrid_retrieve(search_text, selected_scope, top_k=4)
                 context = "\n\n---\n\n".join(
                     f"[{s['source']}, Page {s['page']}]\n{s['text']}" for s in sources
                 )
