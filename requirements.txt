@@ -4,3 +4,4 @@ chromadb
 pypdf
 python-dotenv
 rank-bm25
+scikit-learn

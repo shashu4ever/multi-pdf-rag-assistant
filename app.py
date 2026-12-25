@@ -6,6 +6,7 @@ from dotenv import load_dotenv
 from google import genai
 from pypdf import PdfReader
 from rank_bm25 import BM25Okapi
+from sklearn.feature_extraction.text import HashingVectorizer
 import streamlit as st
 
 
@@ -27,9 +28,21 @@ if not api_key:
 
 ai = genai.Client(api_key=api_key)
 
-# Uses ChromaDB's built-in local embedding model (all-MiniLM-L6-v2) with no API rate limits
+# Stateless local vectorizer: bypasses ChromaDB's ONNX runtime and API rate limits
+vectorizer = HashingVectorizer(
+    n_features=512,
+    ngram_range=(1, 2),
+    norm="l2",
+    alternate_sign=False,
+)
+
+
+def embed_texts(texts: list[str]) -> list[list[float]]:
+    return vectorizer.transform(texts).toarray().tolist()
+
+
 db = chromadb.PersistentClient(path="./chroma_db")
-collection = db.get_or_create_collection(name="my_notes_local")
+collection = db.get_or_create_collection(name="my_notes_v3")
 
 st.set_page_config(page_title="PDF RAG Assistant", page_icon="📚")
 st.title("📚 Multi-PDF RAG Assistant")
@@ -89,12 +102,13 @@ def hybrid_retrieve(search_text: str, selected_scope: str, top_k: int = 4):
     }
     candidate_k = min(8, len(scoped_ids))
 
-    # A. Local Semantic Vector Search (no external embedding API call)
+    # A. Local Vector Similarity Search
+    query_vec = embed_texts([search_text])[0]
     if selected_scope == "All Documents":
-        vec_matches = collection.query(query_texts=[search_text], n_results=candidate_k)
+        vec_matches = collection.query(query_embeddings=[query_vec], n_results=candidate_k)
     else:
         vec_matches = collection.query(
-            query_texts=[search_text],
+            query_embeddings=[query_vec],
             n_results=candidate_k,
             where={"source": selected_scope},
         )
@@ -127,9 +141,9 @@ def hybrid_retrieve(search_text: str, selected_scope: str, top_k: int = 4):
         in_vec = doc_id in vector_ids
         in_bm25 = doc_id in bm25_ids
         match_type = (
-            "Hybrid (Semantic + Keyword)"
+            "Hybrid (Vector + Keyword)"
             if (in_vec and in_bm25)
-            else ("Semantic" if in_vec else "Keyword")
+            else ("Vector" if in_vec else "Keyword")
         )
         results.append(
             {
@@ -169,9 +183,11 @@ with st.sidebar:
                     st.warning(f"No selectable text found in {pdf.name} (skipped).")
                     continue
 
+                vectors = embed_texts(chunks)
                 collection.upsert(
                     ids=[f"{pdf.name}_chunk_{i}" for i in range(len(chunks))],
                     documents=chunks,
+                    embeddings=vectors,
                     metadatas=metadatas,
                 )
                 st.success(f"Indexed {len(chunks)} chunks from {pdf.name}")
