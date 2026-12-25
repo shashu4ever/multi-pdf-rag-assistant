@@ -12,7 +12,13 @@ import streamlit as st
 
 # 1. Load API key and connect to existing ChromaDB folder
 load_dotenv(override=True)
-api_key = (os.getenv("GEMINI_API_KEY") or "").strip().strip('"').strip("'")
+raw_key = os.getenv("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", "")
+api_key = str(raw_key).strip().strip('"').strip("'")
+
+if not api_key:
+    st.error("GEMINI_API_KEY not found. Add it in Streamlit Cloud: Manage app -> Settings -> Secrets.")
+    st.stop()
+
 ai = genai.Client(api_key=api_key)
 
 db = chromadb.PersistentClient(path="./chroma_db")
