@@ -49,7 +49,8 @@ def get_indexed_sources():
 
 
 # Helper: Split each page into overlapping chunks tagged with filename & page number
-def extract_chunks(file_bytes: bytes, filename: str, chunk_size: int = 1800, overlap: int = 150):    reader = PdfReader(BytesIO(file_bytes))
+def extract_chunks(file_bytes: bytes, filename: str, chunk_size: int = 1800, overlap: int = 150):
+    reader = PdfReader(BytesIO(file_bytes))
     chunks, metadatas = [], []
     step = chunk_size - overlap
 
